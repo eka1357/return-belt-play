@@ -6,6 +6,8 @@ import {
   createRun,
   evaluateShift,
   evaluateStars,
+  getShiftPreview,
+  moveDefender,
   retryShift,
   startNextShift,
   stepBeat,
@@ -14,6 +16,7 @@ import {
 import { cloneSnapshot } from '../../sim/engine.js';
 import { scheduleLength } from '../../sim/waves.js';
 import { gameAudio } from './audio.js';
+import { copyTextToClipboard, playtestLog } from './playtest-log.js';
 import { recordStore } from './records.js';
 import { GameStageRenderer } from './stage-renderer.js';
 import {
@@ -21,6 +24,7 @@ import {
   badgeCornerMarkup,
   boltIconMarkup,
   heartSvgMarkup,
+  miniRaiderSvgMarkup,
   miniStarSvgMarkup,
   shopIconMarkup,
   starSvgMarkup,
@@ -42,6 +46,7 @@ const screenRunEnd = document.getElementById('screenRunEnd');
 const overlayError = document.getElementById('overlayError');
 
 const playBtn = document.getElementById('playBtn');
+const titleCopyLastBtn = document.getElementById('titleCopyLastBtn');
 const titleSoundBtn = document.getElementById('titleSoundBtn');
 const titleSoundIcon = document.getElementById('titleSoundIcon');
 const titleSoundText = document.getElementById('titleSoundText');
@@ -93,6 +98,12 @@ const shopAfterLabel = document.getElementById('shopAfterLabel');
 const shopWalletIcon = document.getElementById('shopWalletIcon');
 const shopWalletNum = document.getElementById('shopWalletNum');
 const shopBeltSvg = document.getElementById('shopBeltSvg');
+const shopNextPreview = document.getElementById('shopNextPreview');
+const shopNextLabel = document.getElementById('shopNextLabel');
+const shopNextRaiders = document.getElementById('shopNextRaiders');
+const shopNextBoltIcon = document.getElementById('shopNextBoltIcon');
+const shopNextBoltsNum = document.getElementById('shopNextBoltsNum');
+const shopNextTip = document.getElementById('shopNextTip');
 const shopCards = document.getElementById('shopCards');
 const shopStartShiftBtn = document.getElementById('shopStartShiftBtn');
 
@@ -110,6 +121,7 @@ const runEndHeartsText = document.getElementById('runEndHeartsText');
 const runEndHeartsIcons = document.getElementById('runEndHeartsIcons');
 const runEndRetryBtn = document.getElementById('runEndRetryBtn');
 const runEndNewRunBtn = document.getElementById('runEndNewRunBtn');
+const runEndCopyBtn = document.getElementById('runEndCopyBtn');
 
 // Error overlay refs
 const errorCopy = document.getElementById('errorCopy');
@@ -120,6 +132,7 @@ const stageRenderer = new GameStageRenderer(gameStageSvg);
 // Static icons
 gameWalletIcon.innerHTML = boltIconMarkup(26);
 shopWalletIcon.innerHTML = boltIconMarkup(26);
+if (shopNextBoltIcon) shopNextBoltIcon.innerHTML = boltIconMarkup(16);
 shiftEndBoltIcon.innerHTML = boltIconMarkup(36);
 runEndBoltIcon.innerHTML = boltIconMarkup(30);
 runEndBestBoltIcon.innerHTML = boltIconMarkup(30);
@@ -141,6 +154,9 @@ const uiState = {
   armedTap: false,
   shift1HintDismissed: false,
   placingRiveter: false,
+  movingRiveter: false,
+  chuteNetCaughtThisShift: false,
+  chuteNetCaughtBoltId: null,
   lockedFlashUntilSec: 0,
   crackedHeartIndex: -1,
   clockAnchorSec: 0,
@@ -197,6 +213,18 @@ function renderTitleRecord() {
   if (titleRecordBest) titleRecordBest.textContent = String(snap.bestScore);
   renderRecordRow(titleDayShifts, snap.sets.day);
   renderRecordRow(titleNightShifts, snap.sets.night);
+}
+
+let titleCopyResetId = null;
+
+function renderTitleCopyLastRun() {
+  if (!titleCopyLastBtn) return;
+  const hasSaved = playtestLog.hasLastSavedReport();
+  titleCopyLastBtn.classList.toggle('hidden', !hasSaved);
+  if (!titleCopyResetId) {
+    titleCopyLastBtn.textContent = 'Copy last run';
+    titleCopyLastBtn.classList.remove('is-copied');
+  }
 }
 
 function readUrlOptions() {
@@ -273,6 +301,8 @@ function startNewRun({ anchorSec = null, freshStart = false } = {}) {
   uiState.beatMs = uiState.run.config.beatMs;
   uiState.shift1HintDismissed = false;
   uiState.placingRiveter = false;
+  uiState.movingRiveter = false;
+  playtestLog.startRun({ setKey: activeSet.key });
   beginShiftPresentation({ anchorSec, alignFirstBeatToAnchor: freshStart });
 }
 
@@ -280,6 +310,11 @@ function beginShiftPresentation({ anchorSec = null, alignFirstBeatToAnchor = fal
   clearScheduledUi();
   const run = uiState.run;
   const s = run.shift;
+
+  playtestLog.startShiftAttempt({
+    setKey: uiState.currentWaveSetKey,
+    shiftNumber: run.shiftNumber,
+  });
 
   // Unmute bass from shift 3 and lead from shift 5, staying in phase with groove.
   gameAudio.setShiftMusicLayer(run.shiftNumber);
@@ -294,6 +329,9 @@ function beginShiftPresentation({ anchorSec = null, alignFirstBeatToAnchor = fal
   uiState.prevSnapshot = cloneSnapshot(s);
   uiState.currSnapshot = cloneSnapshot(s);
   uiState.armedTap = false;
+  uiState.movingRiveter = false;
+  uiState.chuteNetCaughtThisShift = false;
+  uiState.chuteNetCaughtBoltId = null;
   uiState.lockedFlashUntilSec = 0;
   uiState.crackedHeartIndex = -1;
   uiState.pulseHitsByRaider = new Map();
@@ -519,7 +557,25 @@ function advanceBeat(nowMs, beatAudioSec) {
   const lastLog = s.beatLog[s.beatLog.length - 1];
   const events = lastLog?.events || [];
 
-  stageRenderer.triggerEvents(events, nowMs);
+  playtestLog.recordBeat({
+    beat: lastLog?.beat ?? s.beat,
+    acceptedTap: Boolean(lastLog?.acceptedTap),
+    phaseBefore: lastLog?.phaseBefore,
+    events,
+  });
+
+  // When Chute Net is owned, the first scrapped bolt of each shift gets catch feedback
+  // (teal net flash, "SAVED!", bank-chime.wav) instead of normal scrap feedback.
+  const presentedEvents = events.map((ev) => {
+    if (ev.type === 'scrap' && run.defenders.chuteNet && !uiState.chuteNetCaughtThisShift) {
+      uiState.chuteNetCaughtThisShift = true;
+      uiState.chuteNetCaughtBoltId = ev.boltId || '__caught__';
+      return { ...ev, type: 'net_catch' };
+    }
+    return ev;
+  });
+
+  stageRenderer.triggerEvents(presentedEvents, nowMs);
 
   // Track per-raider hits within one reverse pulse (its reverse beats + rearm beats)
   if (lastLog) {
@@ -539,7 +595,7 @@ function advanceBeat(nowMs, beatAudioSec) {
   // Audio cues (exact kit gains in src/app/game/audio.js; beat hook intentionally silent)
   gameAudio.playBeat(s.direction);
   let praiseHit = null;
-  for (const ev of events) {
+  for (const ev of presentedEvents) {
     if (ev.type === 'hit') {
       gameAudio.playHit(ev.killed);
       if (inPulse && ev.raiderId) {
@@ -549,7 +605,7 @@ function advanceBeat(nowMs, beatAudioSec) {
           praiseHit = { count, pos: ev.pos };
         }
       }
-    } else if (ev.type === 'bank') {
+    } else if (ev.type === 'bank' || ev.type === 'net_catch') {
       gameAudio.playBank();
     } else if (ev.type === 'scrap') {
       gameAudio.playScrap();
@@ -568,7 +624,7 @@ function advanceBeat(nowMs, beatAudioSec) {
     if (isTriple) gameAudio.playTripleHit();
     else gameAudio.playDoubleHit();
   }
-  if ((s.chuteNetBanks || 0) > chuteNetBefore) {
+  if ((s.chuteNetBanks || 0) > chuteNetBefore && !uiState.chuteNetCaughtThisShift) {
     gameAudio.playBank();
   }
 
@@ -577,6 +633,19 @@ function advanceBeat(nowMs, beatAudioSec) {
   const gainedBolt = run.wallet > walletBefore;
   updateGameplayHud({ crackHeartIndex: crackedIdx, popWallet: gainedBolt });
   updateLeverUi(beatAudioSec);
+
+  if (s.finished || run.phase !== 'shift') {
+    const summary = evaluateShift(run);
+    const shiftWave = run.waves.shifts[summary.shiftNumber - 1];
+    const starRes = evaluateStars(summary, shiftWave?.parBolts);
+    playtestLog.finishShiftAttempt({
+      summary,
+      parBolts: shiftWave?.parBolts ?? null,
+      stars: starRes.stars,
+      score: run.score,
+    });
+    renderTitleCopyLastRun();
+  }
 
   if (run.phase !== 'shift') {
     uiState.pendingShiftEndAtSec = beatAudioSec + SHIFT_END_DELAY_SEC;
@@ -605,6 +674,7 @@ function handleReverseTap(e) {
   }
 
   // Locked tap: shake and display "LOCKED" — never queued!
+  playtestLog.recordRejectedTap();
   uiState.lockedFlashUntilSec = nowSec + 0.46;
   gameAudio.playLocked();
   reverseLeverBtn.classList.remove('shake');
@@ -743,6 +813,12 @@ function showShopScreen() {
   const canPlaceRiveter =
     run.defenders.secondRiveterCell === null && run.wallet >= run.config.costs.secondRiveter;
   uiState.placingRiveter = canPlaceRiveter;
+  uiState.movingRiveter = false;
+  playtestLog.enterShop({
+    afterShift: run.shiftNumber,
+    wallet: run.wallet,
+    riveterCell: run.defenders.secondRiveterCell,
+  });
   setScreen('shop');
   renderShop();
 }
@@ -755,6 +831,9 @@ function renderShop() {
   if (run.defenders.secondRiveterCell !== null || run.wallet < cfg.costs.secondRiveter) {
     uiState.placingRiveter = false;
   }
+  if (run.defenders.secondRiveterCell === null) {
+    uiState.movingRiveter = false;
+  }
 
   renderHearts(shopHeartsPill, run.hearts, run.heartCapacity, { size: 22 });
   shopAfterLabel.textContent = `AFTER SHIFT ${run.shiftNumber}`;
@@ -762,7 +841,30 @@ function renderShop() {
   shopStartShiftBtn.textContent = `START SHIFT ${run.shiftNumber + 1} ▶`;
 
   renderShopBeltPreview();
+  renderNextShiftPreview();
   renderShopCards();
+}
+
+function renderNextShiftPreview() {
+  if (!shopNextPreview) return;
+  const run = uiState.run;
+  const nextShiftNumber = run.shiftNumber + 1;
+  if (nextShiftNumber > run.waves.shifts.length) {
+    shopNextPreview.classList.add('hidden');
+    return;
+  }
+  const preview = getShiftPreview(run, nextShiftNumber);
+  shopNextPreview.classList.remove('hidden');
+  shopNextLabel.textContent = `NEXT: SHIFT ${preview.shiftNumber}`;
+  const denseRaiders = preview.raiders.length >= 6;
+  shopNextRaiders.classList.toggle('is-dense', denseRaiders);
+  shopNextRaiders.innerHTML = preview.raiders
+    .map((hp) => miniRaiderSvgMarkup(hp, { compact: denseRaiders }))
+    .join('');
+  shopNextBoltsNum.textContent = String(preview.bolts);
+  const tipText = preview.tip ? preview.tip.trim() : '';
+  shopNextTip.textContent = tipText;
+  shopNextTip.classList.toggle('hidden', !tipText);
 }
 
 function renderShopBeltPreview() {
@@ -770,6 +872,13 @@ function renderShopBeltPreview() {
   const cfg = run.config;
   const placing = uiState.placingRiveter;
   const secondCell = run.defenders.secondRiveterCell;
+  const moving = uiState.movingRiveter && secondCell !== null;
+  const legalCells = cfg.secondRiveterCells.filter((c) => !cfg.riveterCells.includes(c));
+  const activeSlots = placing
+    ? legalCells
+    : moving
+      ? legalCells.filter((c) => c !== secondCell)
+      : [];
 
   shopBeltSvg.innerHTML = '';
   const defs = svgEl('defs', {}, shopBeltSvg);
@@ -791,29 +900,31 @@ function renderShopBeltPreview() {
       height: 204,
       rx: 18,
       fill: '#1F283A',
-      stroke: placing ? PALETTE.teal : PALETTE.ink,
+      stroke: placing || moving ? PALETTE.teal : PALETTE.ink,
       'stroke-width': 3.2,
     },
     shopBeltSvg
   );
   svgEl('rect', { x: 4, y: 140, width: 358, height: 60, rx: 14, fill: '#151B28' }, shopBeltSvg);
 
-  // Header pill (12px)
+  // Header pill
   const pillText = placing
     ? 'RIVETER SLOTS · TAP TO PLACE'
-    : secondCell !== null
-      ? 'SECOND RIVETER INSTALLED'
-      : 'WORKSHOP BELT LAYOUT';
+    : moving
+      ? 'TAP A GLOWING SLOT TO MOVE'
+      : secondCell !== null
+        ? 'SECOND RIVETER INSTALLED'
+        : 'WORKSHOP BELT LAYOUT';
   svgEl(
     'rect',
     {
-      x: 52,
-      y: 9,
-      width: 262,
-      height: 26,
+      x: 34,
+      y: 7,
+      width: 298,
+      height: 27,
       rx: 9,
       fill: PALETTE.slateDeep,
-      stroke: placing ? PALETTE.tealHi : PALETTE.panelBorder,
+      stroke: placing || moving ? PALETTE.tealHi : PALETTE.panelBorder,
       'stroke-width': 2.4,
     },
     shopBeltSvg
@@ -822,12 +933,12 @@ function renderShopBeltPreview() {
     'text',
     {
       x: 183,
-      y: 26.5,
+      y: 25.5,
       'text-anchor': 'middle',
-      fill: placing ? PALETTE.tealHi : PALETTE.boneMuted,
-      'font-size': 12,
+      fill: placing || moving ? PALETTE.tealHi : PALETTE.boneMuted,
+      'font-size': 13.5,
       'font-weight': 900,
-      'letter-spacing': 0.9,
+      'letter-spacing': 0.5,
     },
     shopBeltSvg
   );
@@ -845,15 +956,6 @@ function renderShopBeltPreview() {
   svgEl('rect', { x: 155, y: 42, width: 52, height: 42, rx: 10, fill: PALETTE.panel, stroke: PALETTE.ink, 'stroke-width': 3 }, shopBeltSvg);
   svgEl('rect', { x: 161, y: 48, width: 40, height: 14, rx: 5, fill: PALETTE.brass, stroke: PALETTE.ink, 'stroke-width': 2.2 }, shopBeltSvg);
   svgEl('rect', { x: 163, y: 106, width: 36, height: 14, rx: 5, fill: PALETTE.brass, stroke: PALETTE.ink, 'stroke-width': 2.8 }, shopBeltSvg);
-
-  // Installed Second Riveter (if owned)
-  if (secondCell !== null && shopCellXs[secondCell] !== undefined) {
-    const sx = shopCellXs[secondCell];
-    svgEl('rect', { x: sx - 5, y: 86, width: 10, height: 24, fill: '#9BA8BC', stroke: PALETTE.ink, 'stroke-width': 2.4 }, shopBeltSvg);
-    svgEl('rect', { x: sx - 16, y: 66, width: 32, height: 22, rx: 6, fill: PALETTE.panel, stroke: PALETTE.ink, 'stroke-width': 2.6 }, shopBeltSvg);
-    svgEl('rect', { x: sx - 12, y: 71, width: 24, height: 7, rx: 3, fill: PALETTE.teal, stroke: PALETTE.ink, 'stroke-width': 1.6 }, shopBeltSvg);
-    svgEl('rect', { x: sx - 17, y: 106, width: 34, height: 14, rx: 5, fill: PALETTE.brass, stroke: PALETTE.ink, 'stroke-width': 2.6 }, shopBeltSvg);
-  }
 
   // Mini Workshop Gate (Right, shows Brass armor plates when Door Plates bought)
   svgEl('rect', { x: 328, y: 56, width: 28, height: 114, rx: 8, fill: PALETTE.panel, stroke: PALETTE.ink, 'stroke-width': 3 }, shopBeltSvg);
@@ -896,7 +998,7 @@ function renderShopBeltPreview() {
 
   // Forward arrows on cells
   for (let c = 0; c < 7; c++) {
-    if (placing && cfg.secondRiveterCells.includes(c)) continue;
+    if (activeSlots.includes(c)) continue;
     const ax = shopCellXs[c];
     if (c === 0 || c === 1) {
       svgEl('path', { d: `M ${ax - 4},148 L ${ax + 3},153 L ${ax - 4},158`, fill: 'none', stroke: PALETTE.ink, 'stroke-width': 4.5, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }, shopBeltSvg);
@@ -906,9 +1008,9 @@ function renderShopBeltPreview() {
     }
   }
 
-  // Interactive Glowing Legal Placement Slots when PLACING Second Riveter!
-  if (placing) {
-    for (const cell of cfg.secondRiveterCells) {
+  // Interactive Glowing Legal Slots (for buying placement OR free moving)
+  if (activeSlots.length > 0) {
+    for (const cell of activeSlots) {
       const cx = shopCellXs[cell];
       const slotG = svgEl(
         'g',
@@ -917,8 +1019,11 @@ function renderShopBeltPreview() {
           transform: `translate(${cx}, 114)`,
           role: 'button',
           tabindex: '0',
-          'aria-label': `Place second riveter on slot ${cell}`,
+          'aria-label': placing
+            ? `Place second riveter on slot ${cell}`
+            : `Move second riveter to slot ${cell}`,
           'data-slot-cell': String(cell),
+          'data-slot-mode': placing ? 'buy' : 'move',
         },
         shopBeltSvg
       );
@@ -940,26 +1045,193 @@ function renderShopBeltPreview() {
         slotG
       );
       svgEl('circle', { cx: 0, cy: -14, r: 13, fill: PALETTE.teal, stroke: PALETTE.ink, 'stroke-width': 2.6 }, slotG);
-      svgEl('path', { d: 'M -6,-14 L 6,-14 M 0,-20 L 0,-8', stroke: PALETTE.ink, 'stroke-width': 3, 'stroke-linecap': 'round' }, slotG);
+      if (placing) {
+        svgEl('path', { d: 'M -6,-14 L 6,-14 M 0,-20 L 0,-8', stroke: PALETTE.ink, 'stroke-width': 3, 'stroke-linecap': 'round' }, slotG);
+      } else {
+        svgEl(
+          'path',
+          { d: 'M 0,-20 L 0,-9 M -5,-13 L 0,-8 L 5,-13', fill: 'none', stroke: PALETTE.ink, 'stroke-width': 2.8, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' },
+          slotG
+        );
+      }
       svgEl('path', { d: 'M -5,4 L 0,10 L 5,4', fill: 'none', stroke: PALETTE.tealHi, 'stroke-width': 2.6, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }, slotG);
 
-      const handlePlace = () => {
+      const handleSlotSelect = () => {
         gameAudio.unlock();
-        const res = buyDefender(run, 'secondRiveter', { cell });
+        if (placing) {
+          const res = buyDefender(run, 'secondRiveter', { cell });
+          if (res.ok) {
+            playtestLog.recordShopAction({
+              type: 'buy',
+              defender: 'secondRiveter',
+              cell,
+              wallet: run.wallet,
+              riveterCell: run.defenders.secondRiveterCell,
+            });
+            gameAudio.playBuy();
+            uiState.placingRiveter = false;
+            uiState.movingRiveter = false;
+            renderShop();
+          }
+          return;
+        }
+        const res = moveDefender(run, 'secondRiveter', { cell });
         if (res.ok) {
-          gameAudio.playBuy();
-          uiState.placingRiveter = false;
+          playtestLog.recordShopAction({
+            type: 'move',
+            defender: 'secondRiveter',
+            cell,
+            wallet: run.wallet,
+            riveterCell: run.defenders.secondRiveterCell,
+          });
+          gameAudio.playLatch();
+          uiState.movingRiveter = false;
           renderShop();
         }
       };
-      slotG.addEventListener('click', handlePlace);
+      slotG.addEventListener('click', handleSlotSelect);
       slotG.addEventListener('keydown', (ev) => {
         if (ev.code === 'Enter' || ev.code === 'Space') {
           ev.preventDefault();
-          handlePlace();
+          handleSlotSelect();
         }
       });
     }
+  }
+
+  // Installed Second Riveter (tappable to lift & move freely; tap again to cancel)
+  if (secondCell !== null && shopCellXs[secondCell] !== undefined) {
+    const sx = shopCellXs[secondCell];
+    const riveterG = svgEl(
+      'g',
+      {
+        class: 'shop-riveter-hit',
+        role: 'button',
+        tabindex: '0',
+        'data-owned-riveter': 'true',
+        'data-riveter-cell': String(secondCell),
+        'data-lifted': moving ? 'true' : 'false',
+        'aria-label': moving ? 'Cancel moving second riveter' : 'Tap to move second riveter',
+      },
+      shopBeltSvg
+    );
+
+    // Clean hit zone covering riveter + its belt cell (strictly inside cell width so neighbor slots never overlap)
+    svgEl('rect', { x: sx - 20, y: 46, width: 40, height: 132, fill: 'transparent' }, riveterG);
+
+    if (moving) {
+      // Lifted shadow + glowing Brass halo around the lifted press
+      svgEl('ellipse', { cx: sx, cy: 125, rx: 14, ry: 4.5, fill: PALETTE.ink, opacity: 0.48 }, riveterG);
+      svgEl(
+        'rect',
+        {
+          x: sx - 21,
+          y: 48,
+          width: 42,
+          height: 74,
+          rx: 10,
+          fill: PALETTE.brass,
+          'fill-opacity': 0.24,
+          stroke: PALETTE.brassHi,
+          'stroke-width': 2.8,
+          'stroke-dasharray': '5 3',
+        },
+        riveterG
+      );
+    }
+
+    const bodyG = svgEl(
+      'g',
+      { transform: moving ? 'translate(0, -10)' : 'translate(0, 0)' },
+      riveterG
+    );
+    svgEl('rect', { x: sx - 5, y: 86, width: 10, height: 24, fill: '#9BA8BC', stroke: PALETTE.ink, 'stroke-width': 2.4 }, bodyG);
+    svgEl(
+      'rect',
+      {
+        x: sx - 16,
+        y: 66,
+        width: 32,
+        height: 22,
+        rx: 6,
+        fill: PALETTE.panel,
+        stroke: moving ? PALETTE.brassHi : PALETTE.tealHi,
+        'stroke-width': moving ? 2.8 : 2.4,
+      },
+      bodyG
+    );
+    svgEl(
+      'rect',
+      {
+        x: sx - 12,
+        y: 71,
+        width: 24,
+        height: 7,
+        rx: 3,
+        fill: moving ? PALETTE.brass : PALETTE.teal,
+        stroke: PALETTE.ink,
+        'stroke-width': 1.6,
+      },
+      bodyG
+    );
+    svgEl(
+      'rect',
+      {
+        x: sx - 17,
+        y: 106,
+        width: 34,
+        height: 14,
+        rx: 5,
+        fill: moving ? PALETTE.brassHi : PALETTE.brass,
+        stroke: PALETTE.ink,
+        'stroke-width': 2.6,
+      },
+      bodyG
+    );
+
+    // "Tap to move" pill directly under the installed riveter (switches to "Tap to cancel" while lifted)
+    svgEl(
+      'rect',
+      {
+        x: sx - 57,
+        y: 178,
+        width: 114,
+        height: 22,
+        rx: 8,
+        fill: moving ? PALETTE.brass : PALETTE.slateDeep,
+        stroke: moving ? PALETTE.ink : PALETTE.tealHi,
+        'stroke-width': 2.2,
+      },
+      riveterG
+    );
+    const moveHint = svgEl(
+      'text',
+      {
+        x: sx,
+        y: 194,
+        'text-anchor': 'middle',
+        fill: moving ? PALETTE.ink : PALETTE.tealHi,
+        'font-size': 14.5,
+        'font-weight': 900,
+        'letter-spacing': 0.2,
+      },
+      riveterG
+    );
+    moveHint.textContent = moving ? 'Tap to cancel' : 'Tap to move';
+
+    const handleToggleMove = () => {
+      gameAudio.unlock();
+      uiState.placingRiveter = false;
+      uiState.movingRiveter = !uiState.movingRiveter;
+      renderShop();
+    };
+    riveterG.addEventListener('click', handleToggleMove);
+    riveterG.addEventListener('keydown', (ev) => {
+      if (ev.code === 'Enter' || ev.code === 'Space') {
+        ev.preventDefault();
+        handleToggleMove();
+      }
+    });
   }
 }
 
@@ -984,9 +1256,13 @@ function renderShopCards() {
     {
       id: 'secondRiveter',
       title: 'Second Riveter',
-      line1: uiState.placingRiveter ? 'Tap a glowing slot' : 'Extra overhead press.',
-      line1Hi: uiState.placingRiveter,
-      line2: riveterOwned ? 'Installed on belt.' : 'Hits raiders for 1 HP.',
+      line1: uiState.placingRiveter || uiState.movingRiveter ? 'Tap a glowing slot' : 'Extra overhead press.',
+      line1Hi: uiState.placingRiveter || uiState.movingRiveter,
+      line2: uiState.movingRiveter
+        ? 'Tap press to cancel.'
+        : riveterOwned
+          ? 'Tap press to move.'
+          : 'Hits raiders for 1 HP.',
       cost: riveterCost,
       owned: riveterOwned,
       ownedLabel: 'OWNED',
@@ -1069,12 +1345,20 @@ function renderShopCards() {
       const id = btn.getAttribute('data-defender');
       if (id === 'secondRiveter') {
         if (run.defenders.secondRiveterCell !== null || run.wallet < cfg.costs.secondRiveter) return;
+        uiState.movingRiveter = false;
         uiState.placingRiveter = !uiState.placingRiveter;
         renderShop();
         return;
       }
       const res = buyDefender(run, id);
       if (res.ok) {
+        playtestLog.recordShopAction({
+          type: 'buy',
+          defender: id,
+          wallet: run.wallet,
+          riveterCell: run.defenders.secondRiveterCell,
+        });
+        uiState.movingRiveter = false;
         gameAudio.playBuy();
         renderShop();
       }
@@ -1094,6 +1378,13 @@ function showRunEndScreen() {
 
   const scoreRecord = recordStore.recordRunScore(run.score);
   renderTitleRecord();
+
+  playtestLog.finishRun({ reason: run.result, score: run.score });
+  renderTitleCopyLastRun();
+  if (runEndCopyBtn) {
+    runEndCopyBtn.textContent = 'Copy results';
+    runEndCopyBtn.classList.remove('is-copied');
+  }
 
   runEndScore.textContent = String(run.score);
   runEndBestScore.textContent = String(scoreRecord.bestScore);
@@ -1223,6 +1514,7 @@ function animationLoop(nowMs) {
       armedTap: uiState.armedTap,
       shiftNumber: run.shiftNumber,
       showShift1Hint: shouldShowShift1Hint(),
+      caughtBoltId: uiState.chuteNetCaughtBoltId,
       config: run.config,
     });
   }
@@ -1239,6 +1531,22 @@ function animationLoop(nowMs) {
 }
 
 // ==================== EVENT BINDINGS ====================
+if (titleCopyLastBtn) {
+  titleCopyLastBtn.addEventListener('click', async () => {
+    const text = playtestLog.getLastSavedReport();
+    if (!text) return;
+    const copied = await copyTextToClipboard(text);
+    if (!copied) return;
+    titleCopyLastBtn.textContent = 'Copied';
+    titleCopyLastBtn.classList.add('is-copied');
+    if (titleCopyResetId) clearTimeout(titleCopyResetId);
+    titleCopyResetId = setTimeout(() => {
+      titleCopyResetId = null;
+      renderTitleCopyLastRun();
+    }, 2000);
+  });
+}
+
 if (titleSoundBtn) {
   titleSoundBtn.addEventListener('click', () => {
     gameAudio.setMuted(!gameAudio.isMuted());
@@ -1292,6 +1600,10 @@ shopStartShiftBtn.addEventListener('click', () => {
   clearScheduledUi();
   gameAudio.unlock();
   if (!uiState.run || uiState.run.phase !== 'shop') return;
+  playtestLog.leaveShop({
+    wallet: uiState.run.wallet,
+    riveterCell: uiState.run.defenders.secondRiveterCell,
+  });
   startNextShift(uiState.run);
   beginShiftPresentation();
 });
@@ -1317,6 +1629,17 @@ runEndNewRunBtn.addEventListener('click', async () => {
   }
 });
 
+if (runEndCopyBtn) {
+  runEndCopyBtn.addEventListener('click', async () => {
+    const text = playtestLog.getCurrentReport();
+    if (!text) return;
+    const copied = await copyTextToClipboard(text);
+    if (!copied) return;
+    runEndCopyBtn.textContent = 'Copied';
+    runEndCopyBtn.classList.add('is-copied');
+  });
+}
+
 errorReloadBtn.addEventListener('click', () => window.location.reload());
 
 async function tryLoadOptionalWaves(url) {
@@ -1334,6 +1657,8 @@ async function tryLoadOptionalWaves(url) {
 async function boot() {
   renderSoundToggle();
   renderTitleRecord();
+  renderTitleCopyLastRun();
+  playtestLog.loadBuildHash();
   gameAudio.preloadRaw();
 
   const urlOpts = readUrlOptions();
